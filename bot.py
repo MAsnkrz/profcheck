@@ -111,20 +111,24 @@ def extract_embed_data(embed):
 def is_qogita_embed(embed):
     """
     Check if this embed is from one of our monitors.
-    Covers: Qogita brand monitors, deep drop, Cocoon Centre, Notino.
+    Covers: Qogita brand monitors, deep drop, Cocoon Centre, Notino, George/ASDA.
     """
     footer = (embed.footer.text if embed.footer else "") or ""
     title  = (embed.title or "").upper()
     footer_lower = footer.lower()
 
     # Footer-based detection
-    if any(k in footer_lower for k in ("qogita", "cocooncenter", "notino")):
+    if any(k in footer_lower for k in ("qogita", "cocooncenter", "notino",
+                                        "george", "asda", "verycosmetics",
+                                        "wholesale-cosmetics", "cherrycosmetics",
+                                        "shure-cosmetics", "wholesale cosmetics")):
         return True
 
     # Title-based detection (works even if footer format changes)
     if any(k in title for k in (
         "PRICE DROP", "NEW LISTING", "BACK IN STOCK", "DEEP DROP",
-        "NEW ON SALE", "PASSES FILTERS", "COCOON CENTRE", "NOTINO SALE"
+        "NEW ON SALE", "PASSES FILTERS", "COCOON CENTRE", "NOTINO SALE",
+        "GEORGE (ASDA)", "NEW —", "🆕", "🟢", "📉"
     )):
         return True
 
