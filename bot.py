@@ -393,19 +393,28 @@ async def on_ready():
 
 @client.event
 async def on_message(message):
+    # Debug: log every message so we can see what the bot receives
+    print(f"[MSG] channel={message.channel.id} webhook_id={message.webhook_id} embeds={len(message.embeds)}")
+
     # Only watch webhook messages (Qogita monitors post via webhook)
     if message.webhook_id is None:
         return
 
     if MONITORED_CHANNEL_IDS and message.channel.id not in MONITORED_CHANNEL_IDS:
+        print(f"[SKIP] channel {message.channel.id} not in monitored list")
         return
 
     if not message.embeds:
         return
 
     for embed in message.embeds:
+        footer = (embed.footer.text if embed.footer else "") or ""
+        print(f"[EMBED] footer={footer!r} title={str(embed.title or '')[:60]!r}")
         if is_qogita_embed(embed):
+            print(f"[MATCH] Recognised — analysing...")
             await analyse_embed(message, embed)
+        else:
+            print(f"[SKIP] Embed not recognised by is_qogita_embed")
 
 
 if __name__ == "__main__":
