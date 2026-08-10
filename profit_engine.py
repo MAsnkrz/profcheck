@@ -136,7 +136,11 @@ def passes_filters(profit_data, keepa_data, filters):
         failures.append(f"Only {offer_count} seller(s) < min {min_sellers}")
 
     max_variance = filters.get("max_buybox_variance")
-    if max_variance is not None and buybox and buybox > 0:
+    # Skip variance check if ROI is very high (≥50%) — price volatility
+    # doesn't matter much when the deal is extremely profitable
+    roi_for_variance = profit_data.get("roi_pct") if profit_data else None
+    skip_variance = roi_for_variance is not None and roi_for_variance >= 50.0
+    if max_variance is not None and buybox and buybox > 0 and not skip_variance:
         if bb_avg30 and bb_avg30 > 0:
             v30 = abs(buybox - bb_avg30) / bb_avg30
             if v30 > max_variance:
