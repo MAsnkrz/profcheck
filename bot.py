@@ -121,7 +121,8 @@ def is_qogita_embed(embed):
     if any(k in footer_lower for k in ("qogita", "cocooncenter", "notino",
                                         "george", "asda", "verycosmetics",
                                         "wholesale-cosmetics", "cherrycosmetics",
-                                        "shure-cosmetics", "wholesale cosmetics")):
+                                        "shure-cosmetics", "wholesale cosmetics",
+                                        "rayburn")):
         return True
 
     # Title-based detection (works even if footer format changes)
