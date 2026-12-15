@@ -225,3 +225,41 @@ def _parse_product(product):
         "amazon_url":      f"https://www.amazon.co.uk/dp/{product.get('asin')}" if product.get("asin") else None,
         "image_url":       (product.get("imagesCSV") or "").split(",")[0] if product.get("imagesCSV") else None,
     }
+
+
+# ---------------------------------------------------------------------------
+# PRICE GRAPH (Keepa graph image API — 1 token per image)
+# ---------------------------------------------------------------------------
+
+GRAPH_DAYS = int(os.getenv("KEEPA_GRAPH_DAYS", "180"))
+
+
+def graph_image(asin, days=None):
+    """
+    Download the Keepa price chart for an Amazon UK ASIN as PNG bytes.
+    Shows Buy Box, Amazon and New prices plus sales rank.
+    Returns None if anything goes wrong (the lead is still posted without it).
+    """
+    if not asin or not KEEPA_API_KEY:
+        return None
+    import requests
+    params = {
+        "key":       KEEPA_API_KEY,
+        "domain":    2,              # amazon.co.uk -> prices in GBP
+        "asin":      asin,
+        "range":     days or GRAPH_DAYS,
+        "amazon":    1,
+        "new":       1,
+        "bb":        1,
+        "salesrank": 1,
+        "width":     800,
+        "height":    400,
+    }
+    try:
+        r = requests.get("https://api.keepa.com/graphimage", params=params, timeout=20)
+        if r.ok and r.headers.get("content-type", "").startswith("image/"):
+            return r.content
+        print(f"  [!] Keepa graph HTTP {r.status_code}: {r.text[:120]!r}")
+    except Exception as e:
+        print(f"  [!] Keepa graph error: {e}")
+    return None

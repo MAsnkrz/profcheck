@@ -35,6 +35,7 @@ Deps: pip install discord.py keepa requests
 import os
 import re
 import asyncio
+import json
 import requests
 import discord
 from urllib.parse import quote
@@ -153,7 +154,7 @@ def _sas_ean_url(barcode, cost_price):
     )
 
 
-def send_to_leads_webhook(embed, original_embed):
+def send_to_leads_webhook(embed, original_embed, graph_png=None):
     """
     Forward a passing product to the check-leads Discord channel
     via webhook. Includes the original Qogita alert embed + the
@@ -188,13 +189,26 @@ def send_to_leads_webhook(embed, original_embed):
             {k: v for k, v in e.items() if v is not None}
             for e in payload["embeds"]
         ]
-        r = requests.post(CHECK_LEADS_WEBHOOK, json=payload, timeout=10)
+
+        def _post():
+            if graph_png:
+                # Attach the Keepa chart as a file and show it inside the analysis embed
+                # (the image is downloaded here so the Keepa key never appears in Discord)
+                payload["embeds"][-1]["image"] = {"url": "attachment://keepa.png"}
+                return requests.post(
+                    CHECK_LEADS_WEBHOOK,
+                    data={"payload_json": json.dumps(payload)},
+                    files={"files[0]": ("keepa.png", graph_png, "image/png")},
+                    timeout=20,
+                )
+            return requests.post(CHECK_LEADS_WEBHOOK, json=payload, timeout=10)
+
+        r = _post()
         if r.status_code == 429:
             import time
             time.sleep(float(r.json().get("retry_after", 5)) + 0.5)
-            requests.post(CHECK_LEADS_WEBHOOK, json=payload, timeout=10)
-        else:
-            r.raise_for_status()
+            r = _post()
+        r.raise_for_status()
         print(f"  Sent to check-leads webhook")
     except Exception as e:
         print(f"  [!] Failed to send to check-leads webhook: {e}")
@@ -379,7 +393,10 @@ async def analyse_embed(message, embed):
     # Step 7: send to check-leads webhook if passes, silently ignore if fails
     if passed and profit_data:
         reply = build_pass_embed(barcode, cost_price, keepa_data, profit_data, clean_title)
-        send_to_leads_webhook(reply, embed)
+        graph_png = await loop.run_in_executor(
+            None, keepa_lookup.graph_image, keepa_data.get("asin")
+        )
+        await loop.run_in_executor(None, send_to_leads_webhook, reply, embed, graph_png)
         print(f"  PASS: {clean_title[:50]} | ROI={profit_data['roi_pct']:.1f}% — sent to check-leads")
     else:
         print(f"  FAIL (ignored): {clean_title[:50]} | reasons: {', '.join(failures)}")
