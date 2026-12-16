@@ -42,6 +42,7 @@ from urllib.parse import quote
 
 import keepa_lookup
 import profit_engine
+import qogita_api
 
 # ---------------------------------------------------------------------------
 # CONFIG
@@ -402,6 +403,146 @@ async def analyse_embed(message, embed):
         print(f"  FAIL (ignored): {clean_title[:50]} | reasons: {', '.join(failures)}")
 
 
+# ---------------------------------------------------------------------------
+# !scan <qogita supplier-inventory link>  — scan one supplier's whole inventory
+# ---------------------------------------------------------------------------
+
+SCAN_ALLOWED_USER_IDS = {
+    int(u) for u in os.getenv("SCAN_ALLOWED_USER_IDS", "").split(",") if u.strip().isdigit()
+}
+_scan_lock = asyncio.Lock()
+_scan_state = {"stop": False, "code": None}
+
+
+def _supplier_embed(code, p):
+    inc = f"{float(p['price']) * 1.2:.2f}"
+    e = discord.Embed(
+        title=f"🏭  SUPPLIER {code} — {(p.get('title') or p['gtin'])[:200]}",
+        url=p.get("url") or f"https://www.qogita.com/supplier-inventory/{code}/",
+        color=0x3498DB,
+    )
+    e.add_field(name="💰 New Price", value=f"**£{p['price']}**", inline=True)
+    e.add_field(name="💷 Price (inc. VAT)", value=f"£{inc}", inline=True)
+    e.add_field(name="🔢 GTIN / EAN", value=f"`{p['gtin']}`", inline=True)
+    e.add_field(name="🏷️ Brand", value=p.get("brand") or "-", inline=True)
+    e.add_field(name="📦 Pack Size", value=str(p["unit_size"]), inline=True)
+    e.add_field(name="📊 Supplier Stock", value=f"{p['inventory']:,} units", inline=True)
+    e.add_field(name="🧾 Price Tier", value=f"order ≥ {p['tier']}", inline=True)
+    e.add_field(name="📑 Traceable", value="✅" if p["traceable"] else "—", inline=True)
+    if p.get("image"):
+        e.set_thumbnail(url=p["image"])
+    e.set_footer(text=f"Qogita Supplier {code} Scan • qogita.com")
+    return e
+
+
+async def run_supplier_scan(message, code):
+    loop = asyncio.get_event_loop()
+    status = await message.reply(f"🏭 **Supplier `{code}`** — logging in to Qogita…", mention_author=False)
+
+    async def say(text):
+        try:
+            await status.edit(content=text)
+        except Exception:
+            pass
+
+    session = qogita_api.QogitaSession()
+    try:
+        await loop.run_in_executor(None, session.__enter__)
+        await say(f"🏭 **Supplier `{code}`** — exporting Qogita offers (takes a few minutes)…")
+        csv_text = await loop.run_in_executor(None, session.offer_export_csv)
+        rows, seen = qogita_api.supplier_offers(csv_text, code)
+        if not seen:
+            await say(f"❌ Supplier `{code}` wasn't found in the Qogita offer export — check the link.")
+            return
+        if not rows:
+            await say(f"ℹ️ Supplier `{code}` has no in-stock offers right now.")
+            return
+
+        total, passes, checked, no_amz = len(rows), 0, 0, 0
+        results = []
+        await say(f"🏭 **Supplier `{code}`** — {total} in-stock products found. Keepa-checking…")
+        for p in rows:
+            if _scan_state["stop"]:
+                break
+            p.update(await loop.run_in_executor(None, session.product_info, p["gtin"]))
+            title = p.get("title") or p["gtin"]
+            kd = await loop.run_in_executor(None, keepa_lookup.lookup_by_ean, p["gtin"])
+            checked += 1
+            row = {"gtin": p["gtin"], "title": title, "cost_ex_vat": p["price"],
+                   "asin": "", "sell_price": "", "profit": "", "roi_pct": "", "result": ""}
+            if not kd or kd.get("error"):
+                no_amz += 1
+                row["result"] = "no Amazon match" if not kd else f"error: {kd['error'][:60]}"
+            else:
+                pdata = profit_engine.calculate(p["price"], kd)
+                ok, fails = profit_engine.passes_filters(pdata, kd, FILTERS)
+                row.update(asin=kd.get("asin", ""), sell_price=kd.get("sell_price", ""),
+                           profit=f"{pdata['profit']:.2f}" if pdata else "",
+                           roi_pct=f"{pdata['roi_pct']:.1f}" if pdata else "")
+                if ok and pdata:
+                    passes += 1
+                    row["result"] = "PASS"
+                    reply = build_pass_embed(p["gtin"], p["price"], kd, pdata, title)
+                    graph = await loop.run_in_executor(None, keepa_lookup.graph_image, kd.get("asin"))
+                    await loop.run_in_executor(None, send_to_leads_webhook, reply,
+                                               _supplier_embed(code, p), graph)
+                else:
+                    row["result"] = "; ".join(fails)[:200]
+            results.append(row)
+            if checked % 10 == 0 or checked == total:
+                await say(f"🏭 **Supplier `{code}`** — checked {checked}/{total} · "
+                          f"✅ {passes} leads · {no_amz} not on Amazon")
+
+        # Summary + CSV of everything checked
+        import csv, io
+        buf = io.StringIO()
+        w = csv.DictWriter(buf, fieldnames=list(results[0].keys()) if results else ["gtin"])
+        w.writeheader(); w.writerows(results)
+        stopped = " (stopped early)" if _scan_state["stop"] else ""
+        await message.reply(
+            f"🏁 **Supplier `{code}` scan done{stopped}** — {checked}/{total} checked · "
+            f"✅ **{passes} leads** sent to check-leads · {no_amz} not on Amazon.",
+            file=discord.File(io.BytesIO(buf.getvalue().encode()), filename=f"qogita_{code}_scan.csv"),
+            mention_author=False,
+        )
+    except Exception as e:
+        print(f"[scan] {code} failed: {e}")
+        await say(f"❌ Supplier `{code}` scan failed: {str(e)[:300]}")
+    finally:
+        await loop.run_in_executor(None, session.__exit__, None, None, None)
+
+
+async def handle_command(message):
+    text = (message.content or "").strip()
+    low = text.lower()
+    if not (low.startswith("!scan") or low.startswith("!stopscan")):
+        return False
+    if SCAN_ALLOWED_USER_IDS and message.author.id not in SCAN_ALLOWED_USER_IDS:
+        await message.reply("⛔ You're not allowed to run scans.", mention_author=False)
+        return True
+    if low.startswith("!stopscan"):
+        if _scan_lock.locked():
+            _scan_state["stop"] = True
+            await message.reply(f"🛑 Stopping the `{_scan_state['code']}` scan after the current product…",
+                                mention_author=False)
+        else:
+            await message.reply("No scan is running.", mention_author=False)
+        return True
+    code = qogita_api.parse_supplier_code(text[5:])
+    if not code:
+        await message.reply("Usage: `!scan https://www.qogita.com/supplier-inventory/XXXXXX/` "
+                            "(or `!stopscan`)", mention_author=False)
+        return True
+    if _scan_lock.locked():
+        await message.reply(f"⏳ A scan of `{_scan_state['code']}` is already running — "
+                            f"wait for it or send `!stopscan`.", mention_author=False)
+        return True
+    async with _scan_lock:
+        _scan_state.update(stop=False, code=code)
+        await run_supplier_scan(message, code)
+    return True
+
+
 @client.event
 async def on_ready():
     print(f"Logged in as {client.user}")
@@ -414,8 +555,10 @@ async def on_message(message):
     # Debug: log every message so we can see what the bot receives
     print(f"[MSG] channel={message.channel.id} webhook_id={message.webhook_id} embeds={len(message.embeds)}")
 
-    # Only watch webhook messages (Qogita monitors post via webhook)
+    # Commands typed by a person: !scan <link>, !stopscan
     if message.webhook_id is None:
+        if not message.author.bot:
+            await handle_command(message)
         return
 
     if MONITORED_CHANNEL_IDS and message.channel.id not in MONITORED_CHANNEL_IDS:
