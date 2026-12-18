@@ -223,7 +223,7 @@ def build_pass_embed(barcode, cost_price, keepa_data, profit_data, clean_title):
 
     fields = [
         # Amazon data
-        {"name": "🛒 Amazon Price",   "value": f"£{profit_data['sell_price']:.2f}", "inline": True},
+        {"name": f"🛒 Sell ({keepa_data.get('sell_source') or 'Amazon'})", "value": f"£{profit_data['sell_price']:.2f}", "inline": True},
         {"name": "📊 BSR",            "value": f"{bsr:,}" if bsr else "-",           "inline": True},
         {"name": "📦 Est. Sales/mo",  "value": f"~{monthly:,}" if monthly else "-",  "inline": True},
         {"name": "🏪 Sellers",    "value": f"{keepa_data.get('fba_sellers', '-')}", "inline": True},
@@ -477,7 +477,7 @@ async def run_supplier_scan(message, code, include_preorders=True):
             checked += 1
             row = {"gtin": p["gtin"], "title": title, "cost_ex_vat": p["price"],
                    "pre_order": "yes" if p.get("pre_order") else "", "pre_order_eta": p.get("eta", ""),
-                   "asin": "", "sell_price": "", "profit": "", "roi_pct": "", "result": ""}
+                   "asin": "", "sell_price": "", "sell_source": "", "profit": "", "roi_pct": "", "result": ""}
             if not kd or kd.get("error"):
                 no_amz += 1
                 row["result"] = "no Amazon match" if not kd else f"error: {kd['error'][:60]}"
@@ -485,6 +485,7 @@ async def run_supplier_scan(message, code, include_preorders=True):
                 pdata = profit_engine.calculate(p["price"], kd)
                 ok, fails = profit_engine.passes_filters(pdata, kd, FILTERS)
                 row.update(asin=kd.get("asin", ""), sell_price=kd.get("sell_price", ""),
+                           sell_source=kd.get("sell_source", ""),
                            profit=f"{pdata['profit']:.2f}" if pdata else "",
                            roi_pct=f"{pdata['roi_pct']:.1f}" if pdata else "")
                 if ok and pdata:
@@ -497,6 +498,9 @@ async def run_supplier_scan(message, code, include_preorders=True):
                                                _supplier_embed(code, p), graph)
                 else:
                     row["result"] = "; ".join(fails)[:200]
+                print(f"  [scan {code}] {p['gtin']} {title[:50]} | sell £{kd.get('sell_price')} "
+                      f"({kd.get('sell_source', '')}) cost £{p['price']} -> "
+                      f"{'PASS' if ok and pdata else 'FAIL: ' + '; '.join(fails)[:160]}")
             results.append(row)
             if checked % 10 == 0 or checked == total:
                 await say(f"🏭 **Supplier `{code}`** — checked {checked}/{total} · "
@@ -522,9 +526,54 @@ async def run_supplier_scan(message, code, include_preorders=True):
         await loop.run_in_executor(None, session.__exit__, None, None, None)
 
 
+async def run_check(message, args):
+    """!check <EAN or ASIN> <cost ex VAT> — full profit breakdown for one product."""
+    parts = args.split()
+    if len(parts) < 2:
+        await message.reply("Usage: `!check <EAN> <Qogita price ex VAT>` e.g. `!check 3600531608729 3.81`",
+                            mention_author=False)
+        return
+    code, cost = parts[0], parts[1].replace("£", "")
+    loop = asyncio.get_event_loop()
+    kd = await loop.run_in_executor(None, keepa_lookup.lookup_by_ean, code)
+    if not kd or kd.get("error"):
+        await message.reply(f"❌ No Amazon UK match for `{code}`" + (f" ({kd['error'][:80]})" if kd else ""),
+                            mention_author=False)
+        return
+    pdata = profit_engine.calculate(cost, kd)
+    if not pdata:
+        await message.reply("❌ Couldn't calculate profit (no Amazon sell price?)", mention_author=False)
+        return
+    ok, fails = profit_engine.passes_filters(pdata, kd, FILTERS)
+    fp = lambda v: f"£{v:.2f}" if isinstance(v, (int, float)) else "—"
+    e = discord.Embed(title=f"{'✅ PASS' if ok else '❌ FAIL'} — {(kd.get('title') or code)[:200]}",
+                      url=f"https://www.amazon.co.uk/dp/{kd.get('asin')}",
+                      color=0x00C853 if ok else 0xE53935)
+    e.add_field(name="🔢 ASIN", value=f"`{kd.get('asin')}`", inline=True)
+    e.add_field(name=f"🛒 Sell ({kd.get('sell_source') or '?'})", value=fp(kd.get("sell_price")), inline=True)
+    e.add_field(name="🏷️ FBA / FBM low", value=f"{fp(kd.get('fba_price'))} / {fp(kd.get('fbm_price'))}", inline=True)
+    e.add_field(name="💷 Cost inc VAT", value=fp(pdata["cost"]), inline=True)
+    e.add_field(name="💸 Fees", value=f"{fp(pdata['total_fees'])} (ref {pdata['ref_pct']*100:.0f}%, FBA {fp(pdata['fba_fee'])})", inline=True)
+    e.add_field(name="🧾 VAT due", value=fp(pdata["vat_due"]), inline=True)
+    e.add_field(name="💰 Profit", value=fp(pdata["profit"]), inline=True)
+    e.add_field(name="📈 ROI", value=f"{pdata['roi_pct']:.0f}%" if pdata.get("roi_pct") is not None else "—", inline=True)
+    e.add_field(name="📊 BSR · sales/mo", value=f"{kd.get('sales_rank') or '—'} · {kd.get('monthly_sales') or '—'}", inline=True)
+    e.add_field(name="📈 BB avg 30d / 90d", value=f"{fp(kd.get('buybox_avg30'))} / {fp(kd.get('buybox_avg90'))}", inline=True)
+    e.add_field(name="👥 Sellers", value=str(kd.get("fba_sellers") or "—"), inline=True)
+    if fails:
+        e.add_field(name="⛔ Failed because", value="\n".join(f"• {f}" for f in fails)[:1000], inline=False)
+    e.set_footer(text="Same Keepa data, profit maths and filters as check-leads")
+    await message.reply(embed=e, mention_author=False)
+
+
 async def handle_command(message):
     text = (message.content or "").strip()
     low = text.lower()
+    if low.startswith("!check"):
+        if SCAN_ALLOWED_USER_IDS and message.author.id not in SCAN_ALLOWED_USER_IDS:
+            return True
+        await run_check(message, text[6:])
+        return True
     if not (low.startswith("!scan") or low.startswith("!stopscan")):
         return False
     if SCAN_ALLOWED_USER_IDS and message.author.id not in SCAN_ALLOWED_USER_IDS:

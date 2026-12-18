@@ -153,10 +153,15 @@ def _parse_product(product):
     stats   = product.get("stats") or {}
     current = stats.get("current") or []
 
-    buybox_price  = _price(current, 10)
+    fba_price     = _price(current, 10)  # cheapest FBA seller (Keepa NEW_FBA)
+    fbm_price     = _price(current, 7)   # cheapest FBM seller incl. shipping (NEW_FBM_SHIPPING)
     amazon_price  = _price(current, 0)
-    new_price     = _price(current, 1)   # 3rd-party new
-    sell_price    = buybox_price or new_price or amazon_price
+    new_price     = _price(current, 1)   # cheapest new offer of any kind
+    # Sell price: cheapest FBA seller; if there are no FBA offers, cheapest FBM seller
+    sell_price    = fba_price or fbm_price or new_price or amazon_price
+    sell_source   = ("FBA" if fba_price else "FBM" if fbm_price else
+                     "New" if new_price else "Amazon" if amazon_price else "")
+    buybox_price  = fba_price            # kept for the variance filter (compares like with like)
 
     # Sales rank — index 3 in current array
     sales_rank = None
@@ -212,6 +217,9 @@ def _parse_product(product):
         "asin":            product.get("asin"),
         "title":           product.get("title"),
         "sell_price":      sell_price,
+        "sell_source":     sell_source,
+        "fba_price":       fba_price,
+        "fbm_price":       fbm_price,
         "buybox_price":    buybox_price,
         "buybox_avg30":    buybox_avg30,
         "buybox_avg90":    buybox_avg90,
