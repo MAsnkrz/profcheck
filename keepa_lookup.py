@@ -30,7 +30,26 @@ def _get_client():
     return _client
 
 
-def lookup_by_ean(ean):
+OFFERS = 20   # live offers to fetch when we need the true cheapest FBA / FBM price
+
+
+def _query(code, is_asin, offers=False):
+    kw = dict(product_code_is_asin=is_asin, domain=DOMAIN, stats=90, history=True, rating=False)
+    if offers:
+        kw.update(offers=OFFERS, only_live_offers=True)
+    return _get_client().query(code, **kw)
+
+
+def lookup_by_asin(asin, offers=True):
+    """Re-fetch one ASIN, by default with live offers (exact cheapest FBA / FBM)."""
+    try:
+        products = _query(asin, True, offers)
+        return _parse_product(products[0]) if products else None
+    except Exception as e:
+        return {"error": str(e)}
+
+
+def lookup_by_ean(ean, offers=False):
     """
     Look up a product on Amazon UK by EAN/GTIN barcode.
     Tries multiple EAN formats to maximise match rate:
@@ -50,14 +69,7 @@ def lookup_by_ean(ean):
 
     for candidate in candidates:
         try:
-            products = api.query(
-                candidate,
-                product_code_is_asin=False,
-                domain=DOMAIN,
-                stats=90,
-                history=True,
-                rating=False,
-            )
+            products = _query(candidate, False, offers)
             if products:
                 print(f"  Keepa match on EAN variant: {candidate}")
                 return _parse_product(products[0])
@@ -67,7 +79,7 @@ def lookup_by_ean(ean):
     return None
 
 
-def lookup_by_title(title):
+def lookup_by_title(title, offers=False):
     """
     Search Amazon UK by product title via Keepa.
     Tries the full title first, then a shortened version (first 5 words)
@@ -91,14 +103,7 @@ def lookup_by_title(title):
 
         # Fetch full data for top result
         try:
-            full = api.query(
-                asins[0],
-                product_code_is_asin=True,
-                domain=DOMAIN,
-                stats=90,
-                history=True,
-                rating=False,
-            )
+            full = _query(asins[0], True, offers)
             if full:
                 print(f"  Keepa title match on: {t[:50]}")
                 return _parse_product(full[0])
@@ -148,13 +153,41 @@ def _estimate_monthly_sales(product):
     return None
 
 
+def _live_offer_prices(product):
+    """(cheapest FBA, cheapest FBM incl. shipping, number of FBA offers) from live
+    offers, or (None, None, None) when offers weren't fetched."""
+    offers = product.get("offers")
+    if not offers:
+        return None, None, None
+    order = product.get("liveOffersOrder")
+    idx = order if order else range(len(offers))
+    fba, fbm, n_fba = [], [], 0
+    for i in idx:
+        if i is None or i >= len(offers):
+            continue
+        o = offers[i] or {}
+        if o.get("condition", 1) != 1:          # New only
+            continue
+        csv = o.get("offerCSV") or []
+        if len(csv) < 3 or csv[-2] is None or csv[-2] <= 0:
+            continue
+        price = csv[-2] + max(csv[-1] or 0, 0)  # landed price (item + shipping)
+        if o.get("isFBA"):
+            fba.append(price); n_fba += 1
+        elif not o.get("isAmazon"):
+            fbm.append(price)
+    return (min(fba) / 100 if fba else None, min(fbm) / 100 if fbm else None, n_fba)
+
+
 def _parse_product(product):
     """Extract all the fields we need from a raw Keepa product dict."""
     stats   = product.get("stats") or {}
     current = stats.get("current") or []
 
-    fba_price     = _price(current, 10)  # cheapest FBA seller (Keepa NEW_FBA)
-    fbm_price     = _price(current, 7)   # cheapest FBM seller incl. shipping (NEW_FBM_SHIPPING)
+    live_fba, live_fbm, live_n_fba = _live_offer_prices(product)
+    offers_checked = live_fba is not None or live_fbm is not None
+    fba_price     = live_fba if offers_checked else _price(current, 10)  # cheapest FBA seller
+    fbm_price     = live_fbm if offers_checked else _price(current, 7)   # cheapest FBM incl. shipping
     amazon_price  = _price(current, 0)
     new_price     = _price(current, 1)   # cheapest new offer of any kind
     # Sell price: cheapest FBA seller; if there are no FBA offers, cheapest FBM seller
@@ -218,6 +251,8 @@ def _parse_product(product):
         "title":           product.get("title"),
         "sell_price":      sell_price,
         "sell_source":     sell_source,
+        "offers_checked":  offers_checked,
+        "fba_offer_count": live_n_fba,
         "fba_price":       fba_price,
         "fbm_price":       fbm_price,
         "buybox_price":    buybox_price,

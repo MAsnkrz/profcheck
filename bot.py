@@ -363,14 +363,14 @@ async def analyse_embed(message, embed):
     tried_title = False
 
     if barcode:
-        keepa_data = await loop.run_in_executor(None, keepa_lookup.lookup_by_ean, barcode)
+        keepa_data = await loop.run_in_executor(None, lambda: keepa_lookup.lookup_by_ean(barcode, offers=True))
 
     # Step 2: fallback to title search if barcode didn't work
     if keepa_data is None and clean_title:
         print(f"  No barcode match — trying title search...")
         tried_title = True
         keepa_data = await loop.run_in_executor(
-            None, keepa_lookup.lookup_by_title, clean_title
+            None, lambda: keepa_lookup.lookup_by_title(clean_title, offers=True)
         )
 
     # Step 3: handle error
@@ -484,6 +484,16 @@ async def run_supplier_scan(message, code, include_preorders=True):
             else:
                 pdata = profit_engine.calculate(p["price"], kd)
                 ok, fails = profit_engine.passes_filters(pdata, kd, FILTERS)
+                # Cheap pass can't see the true cheapest FBA price. If the product is
+                # within reach (FBA usually sits above the cheapest FBM offer), re-fetch
+                # it with live offers and decide on the exact FBA price.
+                if pdata and kd.get("asin") and not kd.get("offers_checked") and \
+                        pdata["profit"] >= FILTERS["min_profit_gbp"] - 2.0:
+                    kd2 = await loop.run_in_executor(None, keepa_lookup.lookup_by_asin, kd["asin"])
+                    if kd2 and not kd2.get("error") and kd2.get("sell_price"):
+                        kd = kd2
+                        pdata = profit_engine.calculate(p["price"], kd)
+                        ok, fails = profit_engine.passes_filters(pdata, kd, FILTERS)
                 row.update(asin=kd.get("asin", ""), sell_price=kd.get("sell_price", ""),
                            sell_source=kd.get("sell_source", ""),
                            profit=f"{pdata['profit']:.2f}" if pdata else "",
@@ -535,7 +545,7 @@ async def run_check(message, args):
         return
     code, cost = parts[0], parts[1].replace("£", "")
     loop = asyncio.get_event_loop()
-    kd = await loop.run_in_executor(None, keepa_lookup.lookup_by_ean, code)
+    kd = await loop.run_in_executor(None, lambda: keepa_lookup.lookup_by_ean(code, offers=True))
     if not kd or kd.get("error"):
         await message.reply(f"❌ No Amazon UK match for `{code}`" + (f" ({kd['error'][:80]})" if kd else ""),
                             mention_author=False)
@@ -559,7 +569,7 @@ async def run_check(message, args):
     e.add_field(name="📈 ROI", value=f"{pdata['roi_pct']:.0f}%" if pdata.get("roi_pct") is not None else "—", inline=True)
     e.add_field(name="📊 BSR · sales/mo", value=f"{kd.get('sales_rank') or '—'} · {kd.get('monthly_sales') or '—'}", inline=True)
     e.add_field(name="📈 BB avg 30d / 90d", value=f"{fp(kd.get('buybox_avg30'))} / {fp(kd.get('buybox_avg90'))}", inline=True)
-    e.add_field(name="👥 Sellers", value=str(kd.get("fba_sellers") or "—"), inline=True)
+    e.add_field(name="👥 Sellers (FBA)", value=f"{kd.get('fba_sellers') or '—'} ({kd.get('fba_offer_count') if kd.get('fba_offer_count') is not None else '?'} FBA)", inline=True)
     if fails:
         e.add_field(name="⛔ Failed because", value="\n".join(f"• {f}" for f in fails)[:1000], inline=False)
     e.set_footer(text="Same Keepa data, profit maths and filters as check-leads")
