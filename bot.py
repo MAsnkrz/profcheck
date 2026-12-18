@@ -416,8 +416,9 @@ _scan_state = {"stop": False, "code": None}
 
 def _supplier_embed(code, p):
     inc = f"{float(p['price']) * 1.2:.2f}"
+    tag = "📅 PRE-ORDER" if p.get("pre_order") else "🏭"
     e = discord.Embed(
-        title=f"🏭  SUPPLIER {code} — {(p.get('title') or p['gtin'])[:200]}",
+        title=f"{tag}  SUPPLIER {code} — {(p.get('title') or p['gtin'])[:200]}",
         url=p.get("url") or f"https://www.qogita.com/supplier-inventory/{code}/",
         color=0x3498DB,
     )
@@ -426,7 +427,12 @@ def _supplier_embed(code, p):
     e.add_field(name="🔢 GTIN / EAN", value=f"`{p['gtin']}`", inline=True)
     e.add_field(name="🏷️ Brand", value=p.get("brand") or "-", inline=True)
     e.add_field(name="📦 Pack Size", value=str(p["unit_size"]), inline=True)
-    e.add_field(name="📊 Supplier Stock", value=f"{p['inventory']:,} units", inline=True)
+    if p.get("pre_order"):
+        e.add_field(name="📅 Pre-order", inline=True,
+                    value=f"Yes{' · due ' + p['eta'] if p.get('eta') else ''}"
+                          f"{' · ' + format(p['inventory'], ',') + ' units' if p['inventory'] else ''}")
+    else:
+        e.add_field(name="📊 Supplier Stock", value=f"{p['inventory']:,} units", inline=True)
     e.add_field(name="🧾 Price Tier", value=f"order ≥ {p['tier']}", inline=True)
     e.add_field(name="📑 Traceable", value="✅" if p["traceable"] else "—", inline=True)
     if p.get("image"):
@@ -435,7 +441,7 @@ def _supplier_embed(code, p):
     return e
 
 
-async def run_supplier_scan(message, code):
+async def run_supplier_scan(message, code, include_preorders=True):
     loop = asyncio.get_event_loop()
     status = await message.reply(f"🏭 **Supplier `{code}`** — logging in to Qogita…", mention_author=False)
 
@@ -450,17 +456,18 @@ async def run_supplier_scan(message, code):
         await loop.run_in_executor(None, session.__enter__)
         await say(f"🏭 **Supplier `{code}`** — exporting Qogita offers (takes a few minutes)…")
         csv_text = await loop.run_in_executor(None, session.offer_export_csv)
-        rows, seen = qogita_api.supplier_offers(csv_text, code)
+        rows, seen = qogita_api.supplier_offers(csv_text, code, include_preorders)
         if not seen:
             await say(f"❌ Supplier `{code}` wasn't found in the Qogita offer export — check the link.")
             return
         if not rows:
-            await say(f"ℹ️ Supplier `{code}` has no in-stock offers right now.")
+            await say(f"ℹ️ Supplier `{code}` has no in-stock or pre-order offers right now.")
             return
 
-        total, passes, checked, no_amz = len(rows), 0, 0, 0
+        total, passes, checked, no_amz, pre_passes = len(rows), 0, 0, 0, 0
         results = []
-        await say(f"🏭 **Supplier `{code}`** — {total} in-stock products found. Keepa-checking…")
+        n_pre = sum(1 for p in rows if p.get("pre_order"))
+        await say(f"🏭 **Supplier `{code}`** — {total - n_pre} in stock + {n_pre} pre-order products. Keepa-checking…")
         for p in rows:
             if _scan_state["stop"]:
                 break
@@ -469,6 +476,7 @@ async def run_supplier_scan(message, code):
             kd = await loop.run_in_executor(None, keepa_lookup.lookup_by_ean, p["gtin"])
             checked += 1
             row = {"gtin": p["gtin"], "title": title, "cost_ex_vat": p["price"],
+                   "pre_order": "yes" if p.get("pre_order") else "", "pre_order_eta": p.get("eta", ""),
                    "asin": "", "sell_price": "", "profit": "", "roi_pct": "", "result": ""}
             if not kd or kd.get("error"):
                 no_amz += 1
@@ -481,6 +489,7 @@ async def run_supplier_scan(message, code):
                            roi_pct=f"{pdata['roi_pct']:.1f}" if pdata else "")
                 if ok and pdata:
                     passes += 1
+                    pre_passes += 1 if p.get("pre_order") else 0
                     row["result"] = "PASS"
                     reply = build_pass_embed(p["gtin"], p["price"], kd, pdata, title)
                     graph = await loop.run_in_executor(None, keepa_lookup.graph_image, kd.get("asin"))
@@ -501,7 +510,8 @@ async def run_supplier_scan(message, code):
         stopped = " (stopped early)" if _scan_state["stop"] else ""
         await message.reply(
             f"🏁 **Supplier `{code}` scan done{stopped}** — {checked}/{total} checked · "
-            f"✅ **{passes} leads** sent to check-leads · {no_amz} not on Amazon.",
+            f"✅ **{passes} leads** sent to check-leads"
+            f"{f' ({pre_passes} pre-order)' if pre_passes else ''} · {no_amz} not on Amazon.",
             file=discord.File(io.BytesIO(buf.getvalue().encode()), filename=f"qogita_{code}_scan.csv"),
             mention_author=False,
         )
@@ -528,10 +538,13 @@ async def handle_command(message):
         else:
             await message.reply("No scan is running.", mention_author=False)
         return True
-    code = qogita_api.parse_supplier_code(text[5:])
+    args = text[5:]
+    include_pre = not any(w in args.lower().split() for w in ("nopre", "instock", "no-preorders"))
+    code = qogita_api.parse_supplier_code(" ".join(w for w in args.split()
+                                                   if w.lower() not in ("nopre", "instock", "no-preorders")))
     if not code:
         await message.reply("Usage: `!scan https://www.qogita.com/supplier-inventory/XXXXXX/` "
-                            "(or `!stopscan`)", mention_author=False)
+                            "(add `nopre` to skip pre-orders, or `!stopscan`)", mention_author=False)
         return True
     if _scan_lock.locked():
         await message.reply(f"⏳ A scan of `{_scan_state['code']}` is already running — "
@@ -539,7 +552,7 @@ async def handle_command(message):
         return True
     async with _scan_lock:
         _scan_state.update(stop=False, code=code)
-        await run_supplier_scan(message, code)
+        await run_supplier_scan(message, code, include_pre)
     return True
 
 

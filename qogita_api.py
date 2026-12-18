@@ -156,16 +156,29 @@ class QogitaSession:
         }
 
 
-def supplier_offers(csv_text, supplier):
-    """In-stock, non-pre-order offers for one supplier, cheapest tier price ex VAT."""
+def _preorder_eta(row):
+    """Any pre-order / delivery date column the export provides (names vary)."""
+    for k, v in row.items():
+        kl = (k or "").lower()
+        if v and any(w in kl for w in ("pre_order_date", "preorder_date", "eta", "available_from",
+                                        "availability_date", "delivery_date", "ship_date", "release")):
+            return str(v).strip()[:10]
+    return ""
+
+
+def supplier_offers(csv_text, supplier, include_preorders=True):
+    """One supplier's buyable offers (in stock, plus pre-orders), cheapest tier price ex VAT."""
     rows, seen_supplier = [], False
     for row in csv.DictReader(io.StringIO(csv_text)):
         if (row.get("supplier_id") or "").strip().upper() != supplier:
             continue
         seen_supplier = True
         inv = _int(row.get("inventory")) or 0
-        if inv <= 0 or (row.get("is_pre_order") or "").lower() == "true":
+        pre = (row.get("is_pre_order") or "").strip().lower() in ("true", "1", "yes")
+        if pre and not include_preorders:
             continue
+        if inv <= 0 and not pre:
+            continue                      # out of stock and not orderable
         tier = next((t for t in TIERS if _int(row.get(t))), None)
         if not tier:
             continue
@@ -176,5 +189,7 @@ def supplier_offers(csv_text, supplier):
             "unit_size": row.get("unit_size") or "1",
             "inventory": inv,
             "traceable": (row.get("is_traceable") or "").lower() == "true",
+            "pre_order": pre,
+            "eta": _preorder_eta(row) if pre else "",
         })
     return rows, seen_supplier
