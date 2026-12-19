@@ -38,9 +38,16 @@ UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.3
 def load():
     try:
         with open(WATCH_FILE) as f:
-            return json.load(f)
+            ws = json.load(f)
     except Exception:
         return []
+    for w in ws:                      # watches saved before the pence fix
+        if not w.get("pence_fixed"):
+            for k in ("start_price", "last_price", "last_alert"):
+                if w.get(k) is not None:
+                    w[k] = round(w[k] / 100.0, 2)
+            w["pence_fixed"] = True
+    return ws
 
 
 def save(watches):
@@ -90,10 +97,16 @@ def resolve_gtin(ref):
 
 
 def _amount(v):
+    """Qogita money -> pounds. Whole numbers are minor units (pence): 182 = £1.82.
+    A decimal string ("1.82") is already in pounds."""
     if isinstance(v, dict):
         v = v.get("amount")
+    if v is None:
+        return None
     try:
-        return float(v)
+        if isinstance(v, str) and "." in v:
+            return float(v)
+        return int(float(v)) / 100.0
     except (TypeError, ValueError):
         return None
 
@@ -156,7 +169,7 @@ def add_watch(ref, target, max_mov, channel_id, user_id):
          "name": meta.get("name") or gtin, "image": meta.get("image", ""),
          "target": target, "max_mov": max_mov, "channel_id": channel_id, "user_id": user_id,
          "start_price": now["price"] if now else None, "last_price": now["price"] if now else None,
-         "last_alert": None, "checked_at": _now(), "added_at": _now()}
+         "last_alert": None, "checked_at": _now(), "added_at": _now(), "pence_fixed": True}
     watches.append(w)
     save(watches)
     return w, now
@@ -237,11 +250,13 @@ def alert_embed(w, o):
     return e
 
 
+WATCH_MENTION = os.getenv("WATCH_MENTION", "@everyone")   # "@everyone", "@here" or "" for none
+
+
 def post_webhook(embed, mention_user=None):
     if not PRICE_WATCH_WEBHOOK:
         return False
-    body = {"embeds": [embed]}
-    if mention_user:
-        body["content"] = f"<@{mention_user}>"
+    body = {"embeds": [embed], "content": WATCH_MENTION or None,
+            "allowed_mentions": {"parse": ["everyone"] if WATCH_MENTION else []}}
     r = requests.post(PRICE_WATCH_WEBHOOK, json=body, timeout=30)
     return r.ok

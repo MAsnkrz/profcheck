@@ -625,7 +625,8 @@ async def run_watch_command(message, low, text):
                                               f"{now.get('supplier') or '?'})") if now else "No offers",
                 inline=True)
     e.add_field(name="🔢 GTIN", value=f"`{w['gtin']}`", inline=True)
-    where = "the price-watch webhook" if price_watch.PRICE_WATCH_WEBHOOK else "this channel"
+    where = ("the price-watch webhook" if price_watch.PRICE_WATCH_WEBHOOK else "this channel") + \
+        (f", tagging {price_watch.WATCH_MENTION}" if price_watch.WATCH_MENTION else "")
     e.set_footer(text=f"Checks every {price_watch.WATCH_INTERVAL_MIN} min · alerts go to {where}")
     if w.get("image"):
         e.set_thumbnail(url=w["image"])
@@ -648,8 +649,9 @@ async def price_watch_loop():
                 if not sent:
                     ch = client.get_channel(w.get("channel_id"))
                     if ch:
-                        await ch.send(content=f"<@{w['user_id']}>" if w.get("user_id") else None,
-                                      embed=discord.Embed.from_dict(emb))
+                        await ch.send(content=price_watch.WATCH_MENTION or None,
+                                      embed=discord.Embed.from_dict(emb),
+                                      allowed_mentions=discord.AllowedMentions(everyone=True))
         except Exception as ex:
             print(f"[watch] cycle error: {ex}")
         await asyncio.sleep(price_watch.WATCH_INTERVAL_MIN * 60)
