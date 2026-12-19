@@ -43,6 +43,7 @@ from urllib.parse import quote
 import keepa_lookup
 import profit_engine
 import qogita_api
+import price_watch
 
 # ---------------------------------------------------------------------------
 # CONFIG
@@ -576,9 +577,92 @@ async def run_check(message, args):
     await message.reply(embed=e, mention_author=False)
 
 
+async def run_watch_command(message, low, text):
+    loop = asyncio.get_running_loop()
+    if low.startswith("!watches"):
+        ws = price_watch.load()
+        if not ws:
+            await message.reply("No price watches. Add one with `!watch <qogita link> <price>`.",
+                                mention_author=False)
+            return
+        lines = []
+        for i, w in enumerate(ws, 1):
+            now = f"£{w['last_price']:.2f}" if w.get("last_price") is not None else "no offers"
+            mov = f" · MOV ≤ £{w['max_mov']:,.0f}" if w.get("max_mov") else ""
+            hit = " ✅" if w.get("last_price") is not None and w["last_price"] <= w["target"] else ""
+            lines.append(f"**{i}.** [{w['name'][:60]}]({w['url']}) — now **{now}**, "
+                         f"target £{w['target']:.2f}{mov}{hit}")
+        e = discord.Embed(title=f"👀 Qogita price watches ({len(ws)})", description="\n".join(lines)[:4000],
+                          color=0x3498DB)
+        e.set_footer(text=f"Checked every {price_watch.WATCH_INTERVAL_MIN} min · !unwatch <number> to remove")
+        await message.reply(embed=e, mention_author=False)
+        return
+    if low.startswith("!unwatch"):
+        key = text[8:].strip()
+        gone = price_watch.remove_watch(key) if key else []
+        await message.reply(("🗑️ Removed: " + ", ".join(w["name"][:60] for w in gone)) if gone
+                            else "Usage: `!unwatch <number from !watches or GTIN>`", mention_author=False)
+        return
+    parsed = price_watch.parse_watch_args(text[6:])
+    if not parsed:
+        await message.reply("Usage: `!watch <qogita product link or GTIN> <target price>`\n"
+                            "e.g. `!watch https://www.qogita.com/products/5K77DD/... 1.50`\n"
+                            "Add `mov500` to only count prices you can get with a £500 MOV.",
+                            mention_author=False)
+        return
+    ref, target, max_mov = parsed
+    note = await message.reply("🔎 Looking up the product on Qogita…", mention_author=False)
+    try:
+        w, now = await loop.run_in_executor(None, price_watch.add_watch, ref, target, max_mov,
+                                            message.channel.id, message.author.id)
+    except Exception as ex:
+        await note.edit(content=f"❌ Couldn't add the watch: {ex}")
+        return
+    e = discord.Embed(title=f"👀 Watching: {w['name'][:200]}", url=w["url"], color=0x3498DB)
+    e.add_field(name="🎯 Alert at", value=f"£{target:.2f} or below"
+                + (f" (MOV ≤ £{max_mov:,.0f})" if max_mov else ""), inline=True)
+    e.add_field(name="💷 Cheapest now", value=(f"£{now['price']:.2f} (£{now['mov']:,.0f} MOV, "
+                                              f"{now.get('supplier') or '?'})") if now else "No offers",
+                inline=True)
+    e.add_field(name="🔢 GTIN", value=f"`{w['gtin']}`", inline=True)
+    where = "the price-watch webhook" if price_watch.PRICE_WATCH_WEBHOOK else "this channel"
+    e.set_footer(text=f"Checks every {price_watch.WATCH_INTERVAL_MIN} min · alerts go to {where}")
+    if w.get("image"):
+        e.set_thumbnail(url=w["image"])
+    await note.edit(content=None, embed=e)
+    if now and now["price"] <= target:
+        await message.channel.send("ℹ️ It's already at or below your target — you'll get an alert on the next check.")
+
+
+async def price_watch_loop():
+    await client.wait_until_ready()
+    loop = asyncio.get_running_loop()
+    while not client.is_closed():
+        try:
+            alerts = await loop.run_in_executor(None, price_watch.run_cycle)
+            for w, o in alerts:
+                emb = price_watch.alert_embed(w, o)
+                sent = False
+                if price_watch.PRICE_WATCH_WEBHOOK:
+                    sent = await loop.run_in_executor(None, price_watch.post_webhook, emb, w.get("user_id"))
+                if not sent:
+                    ch = client.get_channel(w.get("channel_id"))
+                    if ch:
+                        await ch.send(content=f"<@{w['user_id']}>" if w.get("user_id") else None,
+                                      embed=discord.Embed.from_dict(emb))
+        except Exception as ex:
+            print(f"[watch] cycle error: {ex}")
+        await asyncio.sleep(price_watch.WATCH_INTERVAL_MIN * 60)
+
+
 async def handle_command(message):
     text = (message.content or "").strip()
     low = text.lower()
+    if re.match(r"!(watch|watches|unwatch)\b", low):
+        if SCAN_ALLOWED_USER_IDS and message.author.id not in SCAN_ALLOWED_USER_IDS:
+            return True
+        await run_watch_command(message, low, text)
+        return True
     if low.startswith("!check"):
         if SCAN_ALLOWED_USER_IDS and message.author.id not in SCAN_ALLOWED_USER_IDS:
             return True
@@ -615,11 +699,18 @@ async def handle_command(message):
     return True
 
 
+_watch_task = None
+
+
 @client.event
 async def on_ready():
     print(f"Logged in as {client.user}")
     print(f"Filters: {FILTERS}")
     print(f"Watching {len(MONITORED_CHANNEL_IDS)} channel(s): {MONITORED_CHANNEL_IDS}")
+    global _watch_task
+    if _watch_task is None:
+        print(f"[watch] price watches stored in {price_watch.WATCH_FILE}: {len(price_watch.load())}")
+        _watch_task = asyncio.create_task(price_watch_loop())
 
 
 @client.event
