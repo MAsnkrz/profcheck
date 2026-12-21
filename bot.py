@@ -44,6 +44,7 @@ import keepa_lookup
 import profit_engine
 import qogita_api
 import price_watch
+import sheet_scan
 
 # ---------------------------------------------------------------------------
 # CONFIG
@@ -537,6 +538,105 @@ async def run_supplier_scan(message, code, include_preorders=True):
         await loop.run_in_executor(None, session.__exit__, None, None, None)
 
 
+def _sheet_embed(supplier, p, prices_inc_vat):
+    ex = p["price"]
+    e = discord.Embed(title=f"📄 {supplier} — {(p.get('title') or p['gtin'])[:200]}", color=0x9B59B6)
+    e.add_field(name="💰 Cost (ex VAT)", value=f"**£{ex:.2f}**", inline=True)
+    e.add_field(name="💷 Cost (inc. VAT)", value=f"£{ex * 1.2:.2f}", inline=True)
+    e.add_field(name="🔢 EAN", value=f"`{p['gtin']}`", inline=True)
+    if p.get("brand"):
+        e.add_field(name="🏷️ Brand", value=p["brand"], inline=True)
+    if p.get("stock"):
+        e.add_field(name="📊 Supplier Stock", value=str(p["stock"]), inline=True)
+    e.set_footer(text=f"Supplier list scan • {supplier}"
+                      + (" • sheet prices were inc VAT" if prices_inc_vat else ""))
+    return e
+
+
+async def run_sheet_scan(message, att, prices_inc_vat=False):
+    loop = asyncio.get_event_loop()
+    fname = att.filename
+    supplier = re.sub(r"[_\-]+", " ", fname.rsplit(".", 1)[0]).strip()[:80]
+    status = await message.reply(f"📄 **{supplier}** — reading the sheet…", mention_author=False)
+
+    async def say(text):
+        try:
+            await status.edit(content=text)
+        except Exception:
+            pass
+
+    try:
+        data = await att.read()
+        rows, info = await loop.run_in_executor(None, sheet_scan.parse, data, fname)
+    except Exception as e:
+        await say(f"❌ Couldn't read `{fname}`: {str(e)[:300]}")
+        return
+    if not rows:
+        await say(f"❌ No products with an EAN and a price found in `{fname}`.")
+        return
+    if prices_inc_vat:
+        for p in rows:
+            p["price"] = round(p["price"] / 1.2, 4)
+    total, checked, passes, no_amz, results = len(rows), 0, 0, 0, []
+    await say(f"📄 **{supplier}** — {total} products (EAN: *{info['ean_col']}*, price: *{info['price_col']}*, "
+              f"{'inc → ex VAT' if prices_inc_vat else 'ex VAT'}). Keepa-checking…")
+    for p in rows:
+        if _scan_state["stop"]:
+            break
+        title = p.get("title") or p["gtin"]
+        kd = await loop.run_in_executor(None, keepa_lookup.lookup_by_ean, p["gtin"])
+        checked += 1
+        row = {"ean": p["gtin"], "title": title, "cost_ex_vat": f"{p['price']:.2f}", "asin": "",
+               "sell_price": "", "sell_source": "", "profit": "", "roi_pct": "", "bsr": "",
+               "monthly_sales": "", "result": ""}
+        if not kd or kd.get("error"):
+            no_amz += 1
+            row["result"] = "no Amazon match" if not kd else f"error: {kd['error'][:60]}"
+        else:
+            pdata = profit_engine.calculate(f"{p['price']:.2f}", kd)
+            ok, fails = profit_engine.passes_filters(pdata, kd, FILTERS)
+            if pdata and kd.get("asin") and not kd.get("offers_checked") and \
+                    pdata["profit"] >= FILTERS["min_profit_gbp"] - 2.0:
+                kd2 = await loop.run_in_executor(None, keepa_lookup.lookup_by_asin, kd["asin"])
+                if kd2 and not kd2.get("error") and kd2.get("sell_price"):
+                    kd = kd2
+                    pdata = profit_engine.calculate(f"{p['price']:.2f}", kd)
+                    ok, fails = profit_engine.passes_filters(pdata, kd, FILTERS)
+            row.update(asin=kd.get("asin", ""), sell_price=kd.get("sell_price", ""),
+                       sell_source=kd.get("sell_source", ""), bsr=kd.get("sales_rank") or "",
+                       monthly_sales=kd.get("monthly_sales") or "",
+                       profit=f"{pdata['profit']:.2f}" if pdata else "",
+                       roi_pct=f"{pdata['roi_pct']:.1f}" if pdata else "")
+            if ok and pdata:
+                passes += 1
+                row["result"] = "PASS"
+                reply = build_pass_embed(p["gtin"], f"{p['price']:.2f}", kd, pdata, title)
+                graph = await loop.run_in_executor(None, keepa_lookup.graph_image, kd.get("asin"))
+                await loop.run_in_executor(None, send_to_leads_webhook, reply,
+                                           _sheet_embed(supplier, p, prices_inc_vat), graph)
+            else:
+                row["result"] = "; ".join(fails)[:200]
+            print(f"  [sheet] {p['gtin']} {title[:50]} | sell £{kd.get('sell_price')} "
+                  f"({kd.get('sell_source', '')}) cost £{p['price']:.2f} -> "
+                  f"{'PASS' if ok and pdata else 'FAIL: ' + '; '.join(fails)[:160]}")
+        results.append(row)
+        if checked % 10 == 0 or checked == total:
+            await say(f"📄 **{supplier}** — checked {checked}/{total} · ✅ {passes} leads · "
+                      f"{no_amz} not on Amazon")
+    import csv, io
+    buf = io.StringIO()
+    w = csv.DictWriter(buf, fieldnames=list(results[0].keys()) if results else ["ean"])
+    w.writeheader(); w.writerows(results)
+    stopped = " (stopped early)" if _scan_state["stop"] else ""
+    safe = re.sub(r"[^A-Za-z0-9]+", "_", supplier).strip("_") or "supplier"
+    await message.reply(
+        f"🏁 **{supplier} scan done{stopped}** — {checked}/{total} checked · ✅ **{passes} leads** "
+        f"sent to check-leads · {no_amz} not on Amazon.",
+        file=discord.File(io.BytesIO(buf.getvalue().encode()), filename=f"{safe}_scan.csv"),
+        mention_author=False,
+    )
+
+
 async def run_check(message, args):
     """!check <EAN or ASIN> <cost ex VAT> — full profit breakdown for one product."""
     parts = args.split()
@@ -669,6 +769,25 @@ async def handle_command(message):
         if SCAN_ALLOWED_USER_IDS and message.author.id not in SCAN_ALLOWED_USER_IDS:
             return True
         await run_check(message, text[6:])
+        return True
+    if low.startswith("!sheet"):
+        if SCAN_ALLOWED_USER_IDS and message.author.id not in SCAN_ALLOWED_USER_IDS:
+            return True
+        att = next((a for a in message.attachments
+                    if a.filename.lower().endswith((".xlsx", ".xlsm", ".csv"))), None)
+        if not att:
+            await message.reply("Attach the supplier's price list (.xlsx or .csv) to the `!sheet` message.\n"
+                                "Prices are read as **ex VAT** — add `inc` if the sheet's prices include VAT.",
+                                mention_author=False)
+            return True
+        if _scan_lock.locked():
+            await message.reply(f"⏳ A scan of `{_scan_state['code']}` is already running — "
+                                f"wait for it or send `!stopscan`.", mention_author=False)
+            return True
+        inc = "inc" in low.split()
+        async with _scan_lock:
+            _scan_state.update(stop=False, code=att.filename)
+            await run_sheet_scan(message, att, inc)
         return True
     if not (low.startswith("!scan") or low.startswith("!stopscan")):
         return False
